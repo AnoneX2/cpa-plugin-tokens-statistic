@@ -115,6 +115,25 @@ func TestMatchModelsDevPricesAppliesExplicitMapping(t *testing.T) {
 	}
 }
 
+func TestMatchModelsDevPricesAppliesMappingAfterIgnoredSuffix(t *testing.T) {
+	cost := modelsDevCost{Input: 2, Output: 8}
+	catalog := map[string]modelsDevProvider{
+		"provider": {ID: "provider", Models: map[string]modelsDevModel{"catalog-model": {Cost: &cost}}},
+	}
+	settings := store.PriceSyncSettings{
+		IgnoredSuffixes: []string{"-thinking"},
+		Mappings:        []store.PriceSyncMapping{{Source: "local-alias", Target: "catalog-model"}},
+	}
+	result, err := matchModelsDevPrices(catalog, []string{"local-alias-thinking"}, settings, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	price, ok := result.Prices["local-alias-thinking"]
+	if result.Matched != 1 || !ok || price.Input != 2 || price.Output != 8 {
+		t.Fatalf("suffix-aware mapping result = %+v", result)
+	}
+}
+
 func TestModelsDevFetcherValidatesResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		response.Header().Set("Content-Type", "application/json")

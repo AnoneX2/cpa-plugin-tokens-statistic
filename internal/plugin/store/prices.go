@@ -90,6 +90,58 @@ func (s *Store) ObservedModels() ([]string, error) {
 	return result.models, result.err
 }
 
+// ObservedPricingModels returns retained billing model names, including upstream
+// response and per-iteration models no longer listed by the active model API.
+func (s *Store) ObservedPricingModels() ([]string, error) {
+	result, err := requestStore(s, func(resp chan observedModelsResult) any {
+		return observedPricingModelsCommand{now: time.Now().UTC(), resp: resp}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result.models, result.err
+}
+
+func (a *storeActor) observedPricingModels(now time.Time) ([]string, error) {
+	models := make(map[string]struct{})
+	cutoff := retentionCutoff(a.config, now)
+	err := a.db.View(func(tx *bolt.Tx) error {
+		requests := tx.Bucket(requestsBucket)
+		if requests == nil {
+			return errors.New("requests bucket is missing")
+		}
+		cursor := requests.Cursor()
+		for key, value := cursor.Seek(encodeRequestKey(time.Unix(cutoff, 0).UTC().UnixNano(), 0)); key != nil; key, value = cursor.Next() {
+			if len(key) != 16 || value == nil {
+				continue
+			}
+			var item RequestDetail
+			if err := json.Unmarshal(value, &item); err != nil {
+				return fmt.Errorf("decode retained request models: %w", err)
+			}
+			addModel := func(model string) {
+				if model = strings.TrimSpace(model); model != "" {
+					models[model] = struct{}{}
+				}
+			}
+			addModel(item.Model)
+			addModel(item.ResponseModel)
+			if item.Extended != nil {
+				for _, iteration := range item.Extended.Iterations { addModel(iteration.Model) }
+			}
+			if len(models) > MaxModelPriceEntries {
+				return fmt.Errorf("retained pricing model list exceeds %d entries", MaxModelPriceEntries)
+			}
+		}
+		return nil
+	})
+	if err != nil { return nil, err }
+	result := make([]string, 0, len(models))
+	for model := range models { result = append(result, model) }
+	sort.Strings(result)
+	return result, nil
+}
+
 func (a *storeActor) priceBookResponse() ModelPricesResponse {
 	return ModelPricesResponse{
 		SchemaVersion: 2,

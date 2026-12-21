@@ -25,7 +25,7 @@ var (
 	apiKeyLabelsKey         = []byte("api_key_labels")
 )
 
-const persistenceSchemaVersion uint64 = 10
+const persistenceSchemaVersion uint64 = 12
 
 func cloneStringMap(values map[string]string) map[string]string {
 	cloned := make(map[string]string, len(values))

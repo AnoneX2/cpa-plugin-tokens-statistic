@@ -136,6 +136,20 @@ func TestEstimateRequestCostUsesIgnoredSuffixFallback(t *testing.T) {
 	}
 }
 
+func TestEstimateRequestCostMatchesSlashPrefixedRetiredMistralName(t *testing.T) {
+	resolver := newModelPriceResolver(map[string]ModelPrice{
+		"mistral-5-flash": {Input: 0.21, Output: 0.6, CacheRead: 0.025},
+	}, DefaultPriceSyncSettings())
+	request := RequestDetail{
+		Dimensions: Dimensions{Provider: "mistral", ExecutorType: "ExecutorAdapter", Model: "mistral/mistral-5-flash"},
+		Counters:   Counters{InputTokens: 1_000_000, OutputTokens: 1_000_000},
+	}
+	cost := estimateRequestCostWithResolver(request, resolver)
+	if !cost.Priced || math.Abs(cost.TotalUSD-0.81) > 1e-12 {
+		t.Fatalf("slash-prefixed Mistral price was not matched: %+v", cost)
+	}
+}
+
 func TestEstimateRequestCostExactPriceWinsOverNormalizedCandidate(t *testing.T) {
 	resolver := newModelPriceResolver(map[string]ModelPrice{
 		"model":    {Input: 1},

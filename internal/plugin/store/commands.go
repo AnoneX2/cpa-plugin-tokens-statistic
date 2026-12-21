@@ -89,6 +89,10 @@ type observedModelsResult struct {
 	models []string
 	err    error
 }
+type observedPricingModelsCommand struct {
+	now  time.Time
+	resp chan observedModelsResult
+}
 type costSnapshotCommand struct {
 	queryRange Range
 	filter     Filter

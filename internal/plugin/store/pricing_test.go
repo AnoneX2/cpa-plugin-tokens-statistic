@@ -27,6 +27,19 @@ func TestNormalizeModelPricesSupportsCacheAndContextTiers(t *testing.T) {
 	}
 }
 
+func TestComparisonModelNameAppliesMappingAfterIgnoredSuffix(t *testing.T) {
+	settings, err := NormalizePriceSyncSettings(PriceSyncSettings{
+		IgnoredSuffixes: []string{"-thinking"},
+		Mappings:        []PriceSyncMapping{{Source: "local-alias", Target: "catalog-model"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ComparisonModelName("LOCAL-ALIAS-THINKING", settings); got != "catalog-model" {
+		t.Fatalf("comparison name = %q, want catalog-model", got)
+	}
+}
+
 func TestNormalizeModelPricesSupportsServiceTierSchedules(t *testing.T) {
 	prices, err := NormalizeModelPrices(map[string]ModelPrice{
 		"model": {

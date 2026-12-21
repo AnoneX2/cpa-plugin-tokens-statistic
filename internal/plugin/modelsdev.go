@@ -141,7 +141,11 @@ func (r *pluginRuntime) syncModelsDev(settings *store.PriceSyncSettings, sourceM
 			return store.ModelPricesResponse{}, errs.WithStatus(http.StatusBadRequest, "%v", err)
 		}
 	}
-	models, err := normalizeSyncModels(sourceModels)
+	historicalModels, err := st.ObservedPricingModels()
+	if err != nil {
+		return store.ModelPricesResponse{}, err
+	}
+	models, err := normalizeSyncModels(append(sourceModels, historicalModels...))
 	if err != nil {
 		return store.ModelPricesResponse{}, errs.WithStatus(http.StatusBadRequest, "%v", err)
 	}

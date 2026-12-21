@@ -204,3 +204,77 @@ func TestAccountingNormalizerProtocolsAndSolver(t *testing.T) {
 		}
 	})
 }
+
+func TestClassifyProtocolUsesKnownModelFamilyForGenericExecutor(t *testing.T) {
+	tests := []struct {
+		name       string
+		dimensions Dimensions
+		wantKind   cacheAccounting
+	}{
+		{
+			name:       "claude via generic adapter",
+			dimensions: Dimensions{Provider: "custom-relay", ExecutorType: "ExecutorAdapter", Model: "claude-sonnet-4"},
+			wantKind:   cacheAccountingIndependent,
+		},
+		{
+			name:       "gemini via generic adapter",
+			dimensions: Dimensions{Provider: "custom-relay", ExecutorType: "ExecutorAdapter", ResponseModel: "gemini-2.5-flash"},
+			wantKind:   cacheAccountingSubset,
+		},
+		{
+			name:       "Mistral relay via generic adapter",
+			dimensions: Dimensions{Provider: "mistral", ExecutorType: "ExecutorAdapter", Model: "mistral/mistral-5-flash"},
+			wantKind:   cacheAccountingSubset,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			kind, _, known := ClassifyProtocol(test.dimensions)
+			if !known || kind != test.wantKind {
+				t.Fatalf("classification = (%v, %v), want known %v", kind, known, test.wantKind)
+			}
+		})
+	}
+	if _, _, known := ClassifyProtocol(Dimensions{Provider: "custom-relay", ExecutorType: "ExecutorAdapter", Model: "vendor-private-model"}); known {
+		t.Fatal("unknown model family should not be guessed")
+	}
+}
+
+func TestAggregateCacheRateReclassifiesLegacyUnknownCounters(t *testing.T) {
+	dimensions := Dimensions{Provider: "mistral", ExecutorType: "ExecutorAdapter", Model: "deepseek-v4-1-flash-1017"}
+	counters := Counters{
+		Requests:                      1,
+		InputTokens:                   1000,
+		CachedTokens:                  400,
+		CacheReadTokens:               400,
+		CanonicalUnclassifiedRequests: 1,
+	}
+	numerator, denominator, ok := aggregateCacheRateParts(dimensions, counters)
+	if !ok || numerator != 400 || denominator != 1000 {
+		t.Fatalf("legacy cache rate = (%d, %d, %v), want (400, 1000, true)", numerator, denominator, ok)
+	}
+}
+
+func TestResolveBillingLegsForDetailReclassifiesLegacyUnknownModelFamily(t *testing.T) {
+	legacy := CanonicalUsage{Status: AccountingStatusLegacyUnknown, Mode: AccountingModeUnknown, TotalTokens: 1500, UnclassifiedTokens: 1500}
+	detail := RequestDetail{
+		Dimensions: Dimensions{Provider: "mistral", ExecutorType: "ExecutorAdapter", Model: "deepseek-v4-1-flash-1017"},
+		Counters:   Counters{Requests: 1, InputTokens: 1000, CacheReadTokens: 400, CachedTokens: 400, OutputTokens: 500, TotalTokens: 1500},
+		Accounting: &legacy,
+	}
+	_, accounting := ResolveBillingLegsForDetail(detail)
+	if accounting.Status != AccountingStatusClassified || accounting.CacheReadTokens != 400 || accounting.InputTotalTokens != 1000 {
+		t.Fatalf("legacy request accounting = %+v", accounting)
+	}
+}
+
+func TestResolveBillingLegsForDetailRecognizesMistralAdapterCache(t *testing.T) {
+	detail := RequestDetail{
+		Dimensions: Dimensions{Provider: "mistral", ExecutorType: "ExecutorAdapter", Model: "mistral/mistral-5-flash"},
+		Counters:   Counters{Requests: 1, InputTokens: 7000, CachedTokens: 2400, OutputTokens: 200, TotalTokens: 7200},
+	}
+	_, accounting := ResolveBillingLegsForDetail(detail)
+	if accounting.Status != AccountingStatusClassified || accounting.CacheReadTokens != 2400 || accounting.InputTotalTokens != 7000 {
+		t.Fatalf("Mistral adapter accounting = %+v", accounting)
+	}
+}

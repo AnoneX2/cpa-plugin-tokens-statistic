@@ -292,6 +292,14 @@ func (s *Store) run(actor *storeActor) {
 					return false
 				}
 				item.resp <- observedModelsResult{models: actor.observedModels(item.now)}
+			case observedPricingModelsCommand:
+				if err := actor.flush(item.now); err != nil {
+					actor.lastFlushErr = err
+					item.resp <- observedModelsResult{err: err}
+					return false
+				}
+				models, err := actor.observedPricingModels(item.now)
+				item.resp <- observedModelsResult{models: models, err: err}
 			case costSnapshotCommand:
 				now := time.Now().UTC()
 				if err := actor.flush(now); err != nil {
@@ -458,6 +466,11 @@ func (a *storeActor) respondWith(command any, err error) {
 		default:
 		}
 	case observedModelsCommand:
+		select {
+		case item.resp <- observedModelsResult{err: err}:
+		default:
+		}
+	case observedPricingModelsCommand:
 		select {
 		case item.resp <- observedModelsResult{err: err}:
 		default:

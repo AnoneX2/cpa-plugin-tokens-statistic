@@ -346,7 +346,7 @@ func TestManagementStatsAndReset(t *testing.T) {
 
 	emptyModelsSyncRequest, _ := json.Marshal(pluginapi.ManagementRequest{Method: http.MethodPost, Path: runtime.routes.priceSyncPath, Headers: http.Header{"Content-Type": []string{"application/json"}}, Body: []byte(`{"source":"models.dev","models":[]}`)})
 	response, _ = runtime.handleManagement(emptyModelsSyncRequest)
-	if response.StatusCode != http.StatusBadRequest || !strings.Contains(string(response.Body), "at least one CLIProxyAPI model") {
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(response.Body), "\"observed\":1") {
 		t.Fatalf("empty sync models status = %d body=%s", response.StatusCode, response.Body)
 	}
 
@@ -374,7 +374,7 @@ func TestManagementStatsAndReset(t *testing.T) {
 	}
 }
 
-func TestSyncModelsDevUsesProvidedCLIModels(t *testing.T) {
+func TestSyncModelsDevIncludesRetainedUsageModels(t *testing.T) {
 	config := testConfig(t)
 	st, err := store.Open(config)
 	if err != nil {
@@ -382,7 +382,7 @@ func TestSyncModelsDevUsesProvidedCLIModels(t *testing.T) {
 	}
 	runtime := &pluginRuntime{store: st, config: config}
 	defer runtime.shutdown()
-	if err := st.Record(store.Usage{Dimensions: store.Dimensions{Model: "usage-only"}, RequestedAt: time.Now().UTC(), Counters: store.Counters{Requests: 1}}); err != nil {
+	if err := st.Record(store.Usage{Dimensions: store.Dimensions{Model: "usage-only"}, RequestedAt: time.Now().UTC(), Counters: store.Counters{Requests: 1, InputTokens: 100, OutputTokens: 20, TotalTokens: 120}}); err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -398,8 +398,12 @@ func TestSyncModelsDevUsesProvidedCLIModels(t *testing.T) {
 	if _, ok := response.Prices["cli-only"]; !ok {
 		t.Fatalf("CLIProxyAPI model was not synchronized: %+v", response.Prices)
 	}
-	if _, ok := response.Prices["usage-only"]; ok {
-		t.Fatalf("usage-only model was synchronized: %+v", response.Prices)
+	if price, ok := response.Prices["usage-only"]; !ok || price.Input != 9 {
+		t.Fatalf("retained usage model was not synchronized: %+v", response.Prices)
+	}
+	page, err := st.QueryRequests("retention", 0, 10, "usage-only")
+	if err != nil || len(page.Items) != 1 || page.Items[0].EstimatedCost == nil || !page.Items[0].EstimatedCost.Priced {
+		t.Fatalf("historical usage was not repriced: page=%+v err=%v", page, err)
 	}
 }
 

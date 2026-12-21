@@ -318,6 +318,9 @@ func (a *storeActor) initialize() error {
 		if err := migrateCanonicalV10(hours, requests, version); err != nil {
 			return err
 		}
+		if err := migrateCanonicalV12(hours, requests, version); err != nil {
+			return err
+		}
 		loadedGenerations, loadErr := loadAPIKeyGenerations(meta)
 		if loadErr != nil {
 			return loadErr

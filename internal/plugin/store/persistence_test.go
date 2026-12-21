@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -830,7 +831,7 @@ func TestObservedModelsRespectRetention(t *testing.T) {
 	now := time.Now().UTC()
 	for model, requestedAt := range map[string]time.Time{
 		"expired": now.Add(-48 * time.Hour),
-		"current": now.Add(-time.Hour),
+		"current": now,
 	} {
 		if err := store.Record(Usage{Dimensions: Dimensions{Model: model}, RequestedAt: requestedAt, Counters: Counters{Requests: 1}}); err != nil {
 			t.Fatal(err)
@@ -842,6 +843,41 @@ func TestObservedModelsRespectRetention(t *testing.T) {
 	}
 	if len(models) != 1 || models[0] != "current" {
 		t.Fatalf("observed models = %+v", models)
+	}
+	pricingModels, err := store.ObservedPricingModels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pricingModels) != 1 || pricingModels[0] != "current" {
+		t.Fatalf("observed pricing models = %+v", pricingModels)
+	}
+}
+
+func TestObservedPricingModelsIncludesResponseAndIterationModels(t *testing.T) {
+	config := testConfig(t)
+	config.SyncOnRecord = true
+	store, err := Open(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	input, output := uint64(100), uint64(20)
+	usage := Usage{
+		Dimensions: Dimensions{Model: "retired-request-model", ResponseModel: "retired-response-model"},
+		RequestedAt: time.Now().UTC(),
+		Counters: Counters{Requests: 1},
+		Extended: &UsageExtended{Iterations: []UsageIterationRecord{{Model: "retired-iteration-model", InputTokens: &input, OutputTokens: &output}}},
+	}
+	if err := store.Record(usage); err != nil {
+		t.Fatal(err)
+	}
+	models, err := store.ObservedPricingModels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"retired-iteration-model", "retired-request-model", "retired-response-model"}
+	if !reflect.DeepEqual(models, want) {
+		t.Fatalf("observed pricing models = %#v, want %#v", models, want)
 	}
 }
 
@@ -1757,7 +1793,7 @@ func TestV9ToV10MigrationBackfillsKnownAndMarksLegacyUnknownAndRestoreAndDowngra
 	cfg := testConfig(t)
 	origKeys := writeSyntheticV9DB(t, cfg.DataPath, now)
 
-	// Verify frozen Dimensions keys and v9->v10 migration on Open.
+	// Verify frozen Dimensions keys and v9->v11 migration on Open.
 	st, err := Open(cfg)
 	if err != nil {
 		t.Fatalf("Open v9 DB failed: %v", err)
@@ -1802,14 +1838,14 @@ func TestV9ToV10MigrationBackfillsKnownAndMarksLegacyUnknownAndRestoreAndDowngra
 		t.Fatal(err)
 	}
 
-	// Verify BoltDB schema is 10 and hours B+Tree keys remain byte-for-byte identical.
+	// Verify BoltDB schema is current and hours B+Tree keys remain byte-for-byte identical.
 	db, err := bolt.Open(cfg.DataPath, 0o600, &bolt.Options{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := db.View(func(tx *bolt.Tx) error {
-		if ver := decodeUint64(tx.Bucket(metaBucket).Get(schemaKey)); ver != 10 {
-			return fmt.Errorf("schema_version = %d, want 10", ver)
+		if ver := decodeUint64(tx.Bucket(metaBucket).Get(schemaKey)); ver != persistenceSchemaVersion {
+			return fmt.Errorf("schema_version = %d, want %d", ver, persistenceSchemaVersion)
 		}
 		hour := tx.Bucket(hoursBucket).Bucket(encodeInt64(now.Unix()))
 		if hour == nil {
@@ -1827,7 +1863,7 @@ func TestV9ToV10MigrationBackfillsKnownAndMarksLegacyUnknownAndRestoreAndDowngra
 	}
 	_ = db.Close()
 
-	// Verify restoring a v9 backup bytes migrates smoothly to v10.
+	// Verify restoring a v9 backup bytes migrates smoothly to the current schema.
 	v9BackupPath := filepath.Join(t.TempDir(), "v9-backup.db")
 	writeSyntheticV9DB(t, v9BackupPath, now)
 	v9Bytes, err := os.ReadFile(v9BackupPath)
@@ -1851,7 +1887,7 @@ func TestV9ToV10MigrationBackfillsKnownAndMarksLegacyUnknownAndRestoreAndDowngra
 	}
 	_ = st2.Close()
 
-	// Verify future schema version > 10 fails closed rather than opening/downgrading.
+	// Verify future schema version fails closed rather than opening/downgrading.
 	futureDB, err := bolt.Open(cfgRestore.DataPath, 0o600, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1865,6 +1901,63 @@ func TestV9ToV10MigrationBackfillsKnownAndMarksLegacyUnknownAndRestoreAndDowngra
 	if _, err := Open(cfgRestore); err == nil {
 		t.Fatal("expected error opening future schema version DB")
 	}
+}
+
+func TestV10ToV11MigrationReclassifiesRetainedModelRecords(t *testing.T) {
+	config := testConfig(t)
+	now := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Minute)
+	db, err := bolt.Open(config.DataPath, 0o600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dimensions := Dimensions{Provider: "mistral", ExecutorType: "ExecutorAdapter", Model: "deepseek-v4-1-flash-1017"}
+	counters := Counters{Requests: 1, InputTokens: 1000, CachedTokens: 400, CacheReadTokens: 400, OutputTokens: 500, TotalTokens: 1500, CanonicalUnclassifiedRequests: 1}
+	key, err := json.Marshal(dimensions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := json.Marshal(counters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := CanonicalUsage{Status: AccountingStatusLegacyUnknown, Mode: AccountingModeUnknown, TotalTokens: 1500, UnclassifiedTokens: 1500}
+	requestValue, err := json.Marshal(RequestDetail{Sequence: 1, Time: now, Dimensions: dimensions, Counters: counters, Accounting: &legacy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *bolt.Tx) error {
+		meta, err := tx.CreateBucket(metaBucket)
+		if err != nil { return err }
+		if err := meta.Put(schemaKey, encodeUint64(10)); err != nil { return err }
+		if err := meta.Put(sinceKey, encodeInt64(now.Add(-time.Hour).UnixNano())); err != nil { return err }
+		if err := meta.Put(requestSequenceKey, encodeUint64(1)); err != nil { return err }
+		hours, err := tx.CreateBucket(hoursBucket)
+		if err != nil { return err }
+		hour, err := hours.CreateBucket(encodeInt64(now.Truncate(time.Minute).Unix()))
+		if err != nil { return err }
+		if err := hour.Put(key, value); err != nil { return err }
+		requests, err := tx.CreateBucket(requestsBucket)
+		if err != nil { return err }
+		return requests.Put(encodeRequestKey(now.UnixNano(), 1), requestValue)
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil { t.Fatal(err) }
+
+	st, err := Open(config)
+	if err != nil { t.Fatal(err) }
+	page, err := st.QueryRequests("retention", 0, 10, "")
+	if err != nil || len(page.Items) != 1 { t.Fatalf("request page = %+v, %v", page, err) }
+	if page.Items[0].Accounting.Status != AccountingStatusClassified || page.Items[0].Accounting.CacheReadTokens != 400 || !page.Items[0].CacheHit {
+		t.Fatalf("migrated request accounting = %+v", page.Items[0].Accounting)
+	}
+	health, err := st.QueryHealthByFilter(Filter{}, 0)
+	if err != nil { t.Fatal(err) }
+	var numerator, denominator uint64
+	for _, point := range health.Day { numerator += point.CacheRateNumerator; denominator += point.CacheRateDenominator }
+	if numerator != 400 || denominator != 1000 { t.Fatalf("migrated health rate = %d/%d", numerator, denominator) }
+	if err := st.Close(); err != nil { t.Fatal(err) }
 }
 
 func nowUTC() time.Time { return time.Now().UTC() }

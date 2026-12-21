@@ -483,3 +483,132 @@ func migrateCanonicalV10(hours, requests *bolt.Bucket, version uint64) error {
 	}
 	return nil
 }
+
+// migrateCanonicalV12 upgrades legacy-unclassified request records when their
+// protocol can now be identified from provider, executor, or model metadata.
+func migrateCanonicalV12(hours, requests *bolt.Bucket, version uint64) error {
+	if version >= 12 {
+		return nil
+	}
+	if hours != nil {
+		var hourKeys [][]byte
+		if err := hours.ForEach(func(key, value []byte) error {
+			if value == nil {
+				hourKeys = append(hourKeys, append([]byte(nil), key...))
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, hourKey := range hourKeys {
+			hour := hours.Bucket(hourKey)
+			if hour == nil {
+				continue
+			}
+			type hourValueUpdate struct {
+				key   []byte
+				value []byte
+			}
+			var updates []hourValueUpdate
+			if err := hour.ForEach(func(key, value []byte) error {
+				if value == nil {
+					return nil
+				}
+				var dimensions Dimensions
+				if err := json.Unmarshal(key, &dimensions); err != nil {
+					return fmt.Errorf("decode dimensions for v12 migration: %w", err)
+				}
+				kind, reasoning, known := ClassifyProtocol(dimensions)
+				if !known {
+					return nil
+				}
+				var counters Counters
+				if err := json.Unmarshal(value, &counters); err != nil {
+					return fmt.Errorf("decode counters for v12 migration: %w", err)
+				}
+				if counters.Requests == 0 || counters.CanonicalClassifiedRequests > 0 || counters.CanonicalUnclassifiedRequests == 0 {
+					return nil
+				}
+				counters.CanonicalClassifiedRequests = 0
+				counters.CanonicalUnclassifiedRequests = 0
+				counters.CanonicalUncachedInputTokens = 0
+				counters.CanonicalInputTotalTokens = 0
+				counters.CanonicalCacheReadTokens = 0
+				counters.CanonicalCacheCreationTokens = 0
+				counters.CanonicalCacheCreation5m = 0
+				counters.CanonicalCacheCreation30m = 0
+				counters.CanonicalCacheCreation1h = 0
+				counters.CanonicalCacheCreation12h = 0
+				counters.CanonicalNonReasoningOutput = 0
+				counters.CanonicalReasoningTokens = 0
+				counters.CanonicalOutputTotalTokens = 0
+				counters.CanonicalTotalTokens = 0
+			counters.DisplayTokens = nil
+				canonical := canonicalForKnownHypothesis(Usage{Dimensions: dimensions, Counters: counters}, nil, counters, kind, reasoning)
+				applyCanonicalToCounters(&counters, canonical)
+				encoded, err := json.Marshal(counters)
+				if err != nil {
+					return err
+				}
+				updates = append(updates, hourValueUpdate{key: append([]byte(nil), key...), value: encoded})
+				return nil
+			}); err != nil {
+				return err
+			}
+			for _, update := range updates {
+				if err := hour.Put(update.key, update.value); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if requests == nil {
+		return nil
+	}
+	type requestUpdate struct {
+		key   []byte
+		value []byte
+	}
+	var updates []requestUpdate
+	if err := requests.ForEach(func(key, value []byte) error {
+		if value == nil {
+			return nil
+		}
+		var item RequestDetail
+		if err := json.Unmarshal(value, &item); err != nil {
+			return fmt.Errorf("decode request for v12 accounting migration: %w", err)
+		}
+		if item.Accounting == nil || (item.Accounting.Status != AccountingStatusLegacyUnknown && item.Accounting.Status != AccountingStatusUnclassified) {
+			return nil
+		}
+		cacheKind, reasoningKind, known := ClassifyProtocol(item.Dimensions)
+		if !known {
+			return nil
+		}
+		usage := usageForDetail(item)
+		usage.Accounting = nil
+		canonical := NormalizeUsageAccounting(usage)
+		if canonical.Status != AccountingStatusClassified {
+			canonical = canonicalForKnownHypothesis(Usage{Dimensions: item.Dimensions, Counters: item.Counters}, nil, item.Counters, cacheKind, reasoningKind)
+		}
+		if canonical.Status != AccountingStatusClassified {
+			return nil
+		}
+		item.Accounting = &canonical
+		item.CacheHit = canonical.CacheReadTokens > 0
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			return err
+		}
+		updates = append(updates, requestUpdate{key: append([]byte(nil), key...), value: encoded})
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, update := range updates {
+		if err := requests.Put(update.key, update.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -251,6 +251,25 @@ func ClassifyProtocol(d Dimensions) (cacheAccounting, reasoningTokenAccounting, 
 		}
 	}
 
+	// Generic executor adapters may not expose a provider-specific executor name.
+	// Fall back only for model families whose cache accounting convention is clear.
+	model := strings.ToLower(strings.TrimSpace(firstNonEmpty(d.ResponseModel, d.Model)))
+	modelBase := model
+	if slash := strings.LastIndexByte(modelBase, '/'); slash >= 0 {
+		modelBase = strings.TrimSpace(modelBase[slash+1:])
+	}
+	if strings.Contains(model, "claude") || strings.Contains(model, "anthropic") {
+		return cacheAccountingIndependent, reasoningAccountingIncludedInOutput, true
+	}
+	if strings.Contains(model, "gemini") || strings.HasPrefix(model, "models/") {
+		return cacheAccountingSubset, reasoningAccountingSeparateFromOutput, true
+	}
+	for _, marker := range []string{"gpt-", "chatgpt-", "codex", "o1", "o3", "o4", "deepseek-", "mistral-"} {
+		if strings.HasPrefix(modelBase, marker) {
+			return cacheAccountingSubset, reasoningAccountingIncludedInOutput, true
+		}
+	}
+
 	return cacheAccountingSubset, reasoningAccountingUnknown, false
 }
 
@@ -336,6 +355,11 @@ func canonicalCacheRateParts(a *CanonicalUsage) (numerator, denominator uint64, 
 // fall back to protocol classification for legacy aggregate rows.
 func aggregateCacheRateParts(d Dimensions, c Counters) (numerator, denominator uint64, ok bool) {
 	if c.CanonicalClassifiedRequests > 0 || c.CanonicalUnclassifiedRequests > 0 {
+		if c.CanonicalClassifiedRequests == 0 && c.CanonicalUnclassifiedRequests == c.Requests {
+			if kind, known := cacheAccountingForDimensions(d); known {
+				return cacheRateParts(kind, c)
+			}
+		}
 		if c.CanonicalInputTotalTokens == 0 {
 			return 0, 0, false
 		}
@@ -400,7 +424,7 @@ func ResolveBillingLegsForDetail(d RequestDetail) ([]BillingLeg, CanonicalUsage)
 		agg := aggregateIterationCanonical(legs)
 		return legs, agg
 	}
-	if u.Accounting != nil && u.Accounting.Status != "" {
+	if u.Accounting != nil && u.Accounting.Status != "" && u.Accounting.Status != AccountingStatusLegacyUnknown && u.Accounting.Status != AccountingStatusUnclassified {
 		return []BillingLeg{{
 			Type:      firstNonEmpty(d.Operation, "request"),
 			Model:     firstNonEmpty(d.ResponseModel, d.Model),
@@ -434,6 +458,11 @@ func validCanonicalForUsage(a CanonicalUsage, raw Counters) bool {
 func resolveUsageAccounting(u Usage) CanonicalUsage {
 	if u.Extended != nil && len(u.Extended.Iterations) > 0 {
 		return NormalizeUsageAccounting(u)
+	}
+	if u.Accounting != nil && (u.Accounting.Status == AccountingStatusLegacyUnknown || u.Accounting.Status == AccountingStatusUnclassified) {
+		if _, _, known := ClassifyProtocol(u.Dimensions); known {
+			u.Accounting = nil
+		}
 	}
 	if u.Accounting != nil && u.Accounting.Status != "" && validCanonicalForUsage(*u.Accounting, u.Counters) {
 		return *u.Accounting

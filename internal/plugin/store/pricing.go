@@ -503,17 +503,22 @@ func cloneTimePtr(input *time.Time) *time.Time {
 
 func ComparisonModelName(value string, settings PriceSyncSettings) string {
 	value = NormalizeCatalogName(value)
-	for _, mapping := range settings.Mappings {
-		if value == mapping.Source {
-			value = mapping.Target
-			break
-		}
-	}
+	seen := make(map[string]struct{}, len(settings.Mappings)+1)
 	for {
 		previous := value
+		if _, exists := seen[value]; exists {
+			return value
+		}
+		seen[value] = struct{}{}
 		for _, suffix := range settings.IgnoredSuffixes {
 			if strings.HasSuffix(value, suffix) {
 				value = strings.TrimSpace(strings.TrimSuffix(value, suffix))
+				break
+			}
+		}
+		for _, mapping := range settings.Mappings {
+			if value == mapping.Source {
+				value = mapping.Target
 				break
 			}
 		}
